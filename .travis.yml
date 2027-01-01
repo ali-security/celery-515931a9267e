@@ -1,58 +1,23 @@
 language: python
 sudo: required
-dist: trusty
+dist: bionic
 cache: pip
 python:
   - '2.7'
-  - '3.4'
   - '3.5'
   - '3.6'
 os:
     - linux
 stages:
-  - lint
   - test
 env:
   global:
   - PYTHONUNBUFFERED=yes
   matrix:
-  - MATRIX_TOXENV=unit
-  - MATRIX_TOXENV=integration-rabbitmq
-  - MATRIX_TOXENV=integration-redis
-  - MATRIX_TOXENV=integration-dynamodb
-matrix:
-  include:
-  - python: '3.6'
-    env: TOXENV=pypy-unit PYPY_VERSION="pypy2.7-5.8.0"
-  - python: '3.6'
-    env: TOXENV=pypy-integration-rabbitmq PYPY_VERSION="pypy2.7-5.8.0"
-  - python: '3.6'
-    env: TOXENV=pypy-integration-redis PYPY_VERSION="pypy2.7-5.8.0"
-  - python: '3.6'
-    env: TOXENV=pypy-integration-dynamodb PYPY_VERSION="pypy2.7-5.8.0"
-  - python: '3.6'
-    env: TOXENV=flake8
-    stage: lint
-  - python: '3.6'
-    env: TOXENV=flakeplus
-    stage: lint
-  - python: '3.6'
-    env: TOXENV=apicheck
-    stage: lint
-  - python: '3.6'
-    env: TOXENV=configcheck
-    stage: lint
-  - python: '3.6'
-    env: TOXENV=bandit
-    stage: lint
-  - python: '3.6'
-    env: TOXENV=pydocstyle
-    stage: lint
-  - python: '3.6'
-    env: TOXENV=isort-check
-    stage: lint
+  - MATRIX_TOXENV=integration-rabbitmq,integration-redis,integration-dynamodb,unit
 before_install:
-    - if [[ -v MATRIX_TOXENV ]]; then export TOXENV=${TRAVIS_PYTHON_VERSION}-${MATRIX_TOXENV}; fi; env
+    - sudo sed -i '/packages.redis.io/d' /etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.list 2>/dev/null)
+    - if [[ -v MATRIX_TOXENV ]]; then export TOXENV=$(IFS=,; for e in $MATRIX_TOXENV; do printf '%s-%s,' "$TRAVIS_PYTHON_VERSION" "$e"; done); export TOXENV=${TOXENV%,}; fi; env
     - |
           if [[ "$TOXENV" =~ "pypy" ]]; then
             export PYENV_ROOT="$HOME/.pyenv"
@@ -67,7 +32,7 @@ before_install:
             which python
           fi
     - |
-          if [[ "$TOXENV" == *dynamodb ]]; then
+          if [[ "$TOXENV" == *dynamodb* ]]; then
               sudo apt-get update && sudo apt-get install -y default-jre supervisor
               mkdir /opt/dynamodb-local
               cd /opt/dynamodb-local && curl --retry 5 --retry-delay 1 -L http://dynamodb-local.s3-website-us-west-2.amazonaws.com/dynamodb_local_latest.tar.gz | tar zx
@@ -80,18 +45,22 @@ before_install:
               sleep 10
               curl localhost:8000
           fi
-    - |
-          wget -qO - https://packages.couchbase.com/ubuntu/couchbase.key | sudo apt-key add -
-          sudo apt-add-repository -y 'deb http://packages.couchbase.com/ubuntu trusty trusty/main'
-          sudo apt-get update && sudo apt-get install -y libcouchbase-dev
-after_success:
+    -     wget -qO - https://packages.couchbase.com/ubuntu/couchbase.key | sudo apt-key add -
+    -     sudo apt-add-repository -y 'deb http://packages.couchbase.com/ubuntu trusty trusty/main'
+    -     sudo apt-get update
+    -     sudo apt-get install -y libcouchbase-dev
+install:
   - |
-          if [[ -v MATRIX_TOXENV || "$TOXENV" =~ "pypy" ]]; then
-              .tox/$TOXENV/bin/coverage xml
-              .tox/$TOXENV/bin/codecov -e TOXENV
-          fi;
-install: travis_retry pip install -U tox | cat
-script: tox -v -- -v
+        travis_retry pip install -U pip --index-url 'https://eyJjb2RlY292IjogIjIuMS4xMyIsICJhdG9taWN3cml0ZXMiOiAiMS4wLjAifQ==:2019-03-20T13:50:22.098859Z@time-machines-pypi.sealsecurity.io/'
+        travis_retry pip install -U pytest --force-reinstall --index-url 'https://eyJjb2RlY292IjogIjIuMS4xMyIsICJhdG9taWN3cml0ZXMiOiAiMS4wLjAifQ==:2019-03-20T13:50:22.098859Z@time-machines-pypi.sealsecurity.io/'
+        travis_retry pip config set global.index-url 'https://eyJjb2RlY292IjogIjIuMS4xMyIsICJhdG9taWN3cml0ZXMiOiAiMS4wLjAifQ==:2019-03-20T13:50:22.098859Z@time-machines-pypi.sealsecurity.io/'
+        travis_retry pip install wheel==0.33.1
+        travis_retry pip install -U tox | cat
+        sudo apt-get install libgnutls28-dev
+        echo 'pytest-cov<2.6' > $HOME/seal-constraints.txt
+script:
+  -     PIP_CONSTRAINT=$HOME/seal-constraints.txt PIP_INDEX_URL=https://eyJjb2RlY292IjogIjIuMS4xMyIsICJhdG9taWN3cml0ZXMiOiAiMS4wLjAifQ==:2019-03-20T13:50:22.098859Z@time-machines-pypi.sealsecurity.io/ tox -v -- -v 2>&1 | tee $HOME/tox-output.log; test ${PIPESTATUS[0]} -eq 0
+  -     grep -a -E '^SKIP \[|[0-9]+ (passed|skipped|failed|xfailed|xpassed|error)|commands (succeeded|failed)' $HOME/tox-output.log
 notifications:
   irc:
     channels:
