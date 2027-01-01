@@ -1,10 +1,12 @@
 from __future__ import absolute_import, unicode_literals
 
 from datetime import datetime, timedelta
+from time import sleep
 
 import pytest
 
 from celery import chain, chord, group
+from celery.backends.base import BaseKeyValueStoreBackend
 from celery.exceptions import TimeoutError
 from celery.result import AsyncResult, GroupResult, ResultSet
 
@@ -15,6 +17,17 @@ from .tasks import (add, add_chord_to_chord, add_replaced, add_to_all,
                     print_unicode, redis_echo, second_order_replace1, tsum)
 
 TIMEOUT = 120
+
+
+def ids_in_as_tuple(t):
+    """Return every result id found in a result's ``as_tuple()``."""
+    (result_id, parent), children = t
+    ids = [result_id]
+    if parent:
+        ids.extend(ids_in_as_tuple(parent))
+    for child in children or ():
+        ids.extend(ids_in_as_tuple(child))
+    return ids
 
 
 class test_chain:
@@ -264,6 +277,23 @@ class test_group:
 
         assert res.get(timeout=TIMEOUT) == [11, 101, 1001, 2001]
 
+    def test_group_ending_a_chain_in_a_group_gets_its_own_id(self, manager):
+        """The inner group must not take the outer group's id as its own."""
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        res = group(
+            identity.si(1),
+            chain(identity.si(2), group(identity.si(3), identity.si(4))),
+        ).apply_async()
+        assert res.results[0].get(timeout=TIMEOUT) == 1
+        assert res.results[1].join(timeout=TIMEOUT) == [3, 4]
+        ids = ids_in_as_tuple(res.as_tuple())
+        # Two GroupResults and four tasks.
+        assert len(ids) == len(set(ids)) == 6, ids
+
 
 def assert_ids(r, expected_value, expected_root_id, expected_parent_id):
     root_id, parent_id, value = r.get(timeout=TIMEOUT)
@@ -273,6 +303,32 @@ def assert_ids(r, expected_value, expected_root_id, expected_parent_id):
 
 
 class test_chord:
+
+    @flaky
+    def test_simple_chord_with_a_delay_in_group_save(self, manager,
+                                                     monkeypatch):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        if not isinstance(manager.app.backend, BaseKeyValueStoreBackend):
+            raise pytest.skip('The delay may only occur in the cache backend')
+
+        x = BaseKeyValueStoreBackend._apply_chord_incr
+
+        def apply_chord_incr_with_sleep(self, *args, **kwargs):
+            sleep(1)
+            x(self, *args, **kwargs)
+
+        monkeypatch.setattr(BaseKeyValueStoreBackend,
+                            '_apply_chord_incr',
+                            apply_chord_incr_with_sleep)
+
+        c = chord(header=[add.si(1, 1), add.si(1, 1)], body=tsum.s())
+
+        result = c()
+        assert result.get(timeout=TIMEOUT) == 4
 
     @flaky
     def test_redis_subscribed_channels_leak(self, manager):
@@ -455,6 +511,21 @@ class test_chord:
 
         res = c()
         assert [[[[3, 3], 4], 5], 6] == res.get(timeout=TIMEOUT)
+
+    def test_group_body_does_not_take_the_header_id(self, manager):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        res = chord(
+            group(identity.si(1), identity.si(2)),
+            group(identity.si(3), identity.si(4)),
+        ).apply_async()
+        assert res.get(timeout=TIMEOUT) == [3, 4]
+        ids = ids_in_as_tuple(res.as_tuple())
+        # The header and body GroupResults and four tasks.
+        assert len(ids) == len(set(ids)) == 6, ids
 
     @flaky
     def test_parent_ids(self, manager):

@@ -5,7 +5,10 @@ import json
 import pytest
 from case import MagicMock, Mock
 
+from celery import states
 from celery._state import _task_stack
+from celery.app.task import Context
+from celery.backends.cache import CacheBackend
 from celery.canvas import (Signature, _chain, _maybe_group, chain, chord,
                            chunks, group, maybe_signature, maybe_unroll_group,
                            signature, xmap, xstarmap)
@@ -596,6 +599,21 @@ class test_group(CanvasCase):
         finally:
             _task_stack.pop()
 
+    @pytest.mark.parametrize('task_protocol', [2, 1])
+    def test_group_ending_a_chain_in_a_group_gets_its_own_id(self,
+                                                              task_protocol):
+        # group_id names the group a signature belongs to, so the inner
+        # group must not adopt the outer group's id as its own.
+        self.app.conf.task_protocol = task_protocol
+        res = group(
+            self.add.si(1, 1),
+            chain(self.add.si(2, 2),
+                  group(self.add.si(3, 3), self.add.si(4, 4))),
+        ).apply_async()
+        inner = res.results[1]
+        assert isinstance(inner, GroupResult)
+        assert inner.id != res.id
+
     def test_from_dict(self):
         x = group([self.add.s(2, 2), self.add.s(4, 4)])
         x['args'] = (2, 2)
@@ -741,6 +759,54 @@ class test_chord(CanvasCase):
         x.freeze()
         x.tasks = [self.add.s(2, 2)]
         x.freeze()
+
+    def test_group_body_does_not_take_the_header_id(self):
+        res = chord(
+            group(self.add.si(1, 1), self.add.si(2, 2)),
+            group(self.add.si(3, 3), self.add.si(4, 4)),
+        ).apply_async()
+        assert isinstance(res, GroupResult)
+        assert res.id != res.parent.id
+
+    def test_header_result_saved_before_header_is_sent(self, monkeypatch):
+        # A header task may finish before chord.run returns, so the
+        # chord's group result must already be saved when the header
+        # tasks are sent, or the chord fails with
+        # ChordError('GroupResult ... no longer exists').
+        backend = self.app.backend = CacheBackend(
+            app=self.app, backend='memory://')
+        assert backend.implements_incr
+
+        @self.app.task(shared=False)
+        def xsum(numbers):
+            return sum(numbers)
+
+        sent_bodies = []
+
+        def apply_async(sig, args=(), kwargs=None, **options):
+            options = dict(sig.options, **options)
+            if not options.get('chord'):
+                # The chord body, sent once every header task is done.
+                sent_bodies.append((sig.id, tuple(args or ())))
+                return sig.freeze()
+            # A header task: a worker picks it up and finishes it at
+            # once, before the client has returned from chord.run.
+            request = Context(
+                id=options['task_id'], group=options['group_id'],
+                chord=options['chord'],
+            )
+            backend.mark_as_done(
+                request.id, sig.type(*sig.args), request=request)
+            return sig.freeze()
+
+        monkeypatch.setattr(Signature, 'apply_async', apply_async)
+
+        res = chord(
+            [self.add.si(1, 1), self.add.si(2, 2)], body=xsum.s(),
+        ).apply_async()
+
+        assert sent_bodies == [(res.id, ([2, 4],))]
+        assert res.state == states.PENDING
 
 
 class test_maybe_signature(CanvasCase):
